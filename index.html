@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src https://script.google.com https://script.googleusercontent.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>U-FIT FIT FOR U | สั่งซื้ออาหารคลีน</title>
 <meta name="description" content="อาหารคลีน U-FIT 7 เมนู เครื่องปรุง Low Sodium ส่งห้องเย็นควบคุมอุณหภูมิทั่วไทย">
 <meta name="theme-color" content="#000000">
@@ -52,6 +54,10 @@
     <p class="hint">แตะที่รูปเพื่อขยายดูรายละเอียดเมนู</p>
   </section>
   <section class="promos" id="promos" aria-label="โปรโมชัน"></section>
+  <section class="card menus" id="menus" hidden>
+    <h2>เมนูในเซต <span id="menuCount"></span> เมนู</h2>
+    <ul id="menuList"></ul>
+  </section>
 
   <form id="orderForm" class="cols" novalidate>
     <div class="stack">
@@ -112,7 +118,7 @@
   <form id="settings" class="card" hidden>
     <h2>ตั้งค่าระบบ</h2>
     <div class="two">
-      <div class="f"><label for="sPP">เลขพร้อมเพย์ (เบอร์มือถือ / เลขบัตรประชาชน / เลขภาษี)</label><input id="sPP" inputmode="numeric" maxlength="20"></div>
+      <div class="f"><label for="sPP">เลขพร้อมเพย์ (แนะนำเบอร์มือถือหรือเลขภาษีร้าน เลขนี้ลูกค้าทุกคนเห็น)</label><input id="sPP" inputmode="numeric" maxlength="20"></div>
       <div class="f"><label for="sAcc">ชื่อบัญชี</label><input id="sAcc" maxlength="100"></div>
     </div>
     <div class="three" id="sPacks"></div>

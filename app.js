@@ -3,7 +3,9 @@
 
 /* ---------- ค่าคงที่ ---------- */
 const API = String((window.UFIT_CONFIG || {}).apiUrl || '').trim();
-const DEMO = !API;
+// ยังไม่ใส่ URL = ปิดรับออร์เดอร์ เพื่อไม่ให้ลูกค้าคิดว่าสั่งสำเร็จทั้งที่ไม่ถึงร้าน (ทดลองได้ที่ ?demo=1)
+const DEMO = !API && new URLSearchParams(location.search).get('demo') === '1';
+const CLOSED = !API && !DEMO;
 const REGIONS = ['ภาคกลาง', 'ภาคเหนือ', 'ภาคอีสาน', 'ภาคตะวันออก', 'ภาคตะวันตก', 'ภาคใต้'];
 const STATUS = { pending: 'รอดำเนินการ', paid: 'ชำระเงินแล้ว', shipped: 'จัดส่งแล้ว', cancelled: 'ยกเลิก' };
 const PACKS = [
@@ -77,6 +79,7 @@ function setToken(t) {
 }
 
 async function api(action, data) {
+  if (CLOSED) throw err('ร้านยังไม่เปิดรับออร์เดอร์ผ่านเว็บ', 'CLOSED');
   if (DEMO) return demo(action, data || {});
   let out;
   try {
@@ -94,6 +97,7 @@ function demo(action, d) {
   const settings = store.get('settings', DEFAULTS);
   switch (action) {
     case 'config': return settings;
+    case 'stock': return { sets: null, menus: [] };
     case 'images': return store.get('images', ['', '', '']);
     case 'order': {
       const o = d.order, p = settings.packages[o.qty - 1], now = new Date();
@@ -164,8 +168,9 @@ function qrSvg(text) {
 }
 
 /* ---------- หน้าร้าน ---------- */
-let cfg = DEFAULTS, images = ['', '', ''], qty = 1, slip = '', requestId = uid();
+let cfg = DEFAULTS, images = ['', '', ''], stock = { sets: null, menus: [] }, qty = 1, slip = '', requestId = uid();
 const pack = () => cfg.packages[qty - 1];
+const canBuy = n => !CLOSED && (stock.sets === null || n <= stock.sets);
 const freeShip = i => i === 2 && !cfg.packages[i].shipping;
 const total = () => pack().price + pack().shipping;
 
@@ -181,6 +186,34 @@ function art(n) {
 }
 const picture = i => images[i] ? `<img src="${esc(images[i])}" alt="${esc(PACKS[i].name)}">` : art(i + 1);
 
+function renderMenus() {
+  const list = Array.isArray(stock.menus) ? stock.menus.filter(m => m && m.name) : [];
+  $('menus').hidden = !list.length;
+  $('menuCount').textContent = list.length;
+  $('menuList').innerHTML = list.map(m => {
+    const facts = [m.kcal ? `${m.kcal} kcal` : '', m.pro ? `โปรตีน ${m.pro} ก.` : '', m.carb ? `คาร์บ ${m.carb} ก.` : '',
+      m.fat ? `ไขมัน ${m.fat} ก.` : '', m.na ? `โซเดียม ${m.na} มก.` : ''].filter(Boolean).join(' · ');
+    return `<li><b>${esc(m.name)}</b>${m.out ? '<span class="out">หมดชั่วคราว</span>' : ''}${facts ? `<small>${esc(facts)}</small>` : ''}${m.ing ? `<small>${esc(m.ing)}</small>` : ''}</li>`;
+  }).join('');
+}
+let sending = false;
+function renderState() {
+  if (sending) return;
+  const none = !CLOSED && stock.sets === 0;
+  $('submit').disabled = CLOSED || none;
+  $('submit').querySelector('span').textContent = CLOSED ? 'ยังไม่เปิดรับออร์เดอร์' : none ? 'สินค้าหมดชั่วคราว' : 'ยืนยันการสั่งซื้อ';
+}
+async function loadStock() {
+  try {
+    const s = await api('stock');
+    const next = { sets: s && Number.isFinite(s.sets) ? s.sets : null, menus: s && s.menus || [] };
+    if (JSON.stringify(next) === JSON.stringify(stock)) return;
+    stock = next;
+  } catch (x) { return; } // เช็กสต็อกไม่ได้ ก็ยังสั่งได้ เพราะหลังบ้านเช็กซ้ำตอนบันทึก
+  if (!canBuy(qty)) qty = Math.max(1, stock.sets);
+  renderShop(); renderMenus();
+}
+
 function renderShop() {
   const base = cfg.packages[0].price;
   $('promos').innerHTML = PACKS.map((p, i) => `<button type="button" class="promo" data-i="${i}">
@@ -189,11 +222,12 @@ function renderShop() {
     <span class="price">${baht(cfg.packages[i].price)}</span></span></button>`).join('');
   $('packs').innerHTML = PACKS.map((p, i) => {
     const full = base * (i + 1), price = cfg.packages[i].price;
-    return `<label><input type="radio" name="qty" value="${i + 1}" ${qty === i + 1 ? 'checked' : ''}>
-      <b>${i + 1} เซต</b><small>${(i + 1) * 7} มื้อ<br>${p.note}${freeShip(i) ? ' ส่งฟรีห้องเย็น' : ''}</small>
+    const ok = canBuy(i + 1);
+    return `<label class="${ok ? '' : 'off'}"><input type="radio" name="qty" value="${i + 1}" ${qty === i + 1 && ok ? 'checked' : ''} ${ok ? '' : 'disabled'}>
+      <b>${i + 1} เซต</b><small>${(i + 1) * 7} มื้อ<br>${p.note}${freeShip(i) ? ' ส่งฟรีห้องเย็น' : ''}${ok || CLOSED ? '' : '<br><b class="left">สต็อกไม่พอ</b>'}</small>
       <span class="price">${baht(price)}${full > price ? `<s>${baht(full)}</s>` : ''}</span></label>`;
   }).join('');
-  renderSummary();
+  renderSummary(); renderState();
 }
 function renderSummary() {
   const p = pack();
@@ -202,6 +236,10 @@ function renderSummary() {
     <div><dt>ราคาเซต</dt><dd>${baht(p.price)}</dd></div>` +
     (p.shipping || qty === 3 ? `<div><dt>ค่าส่ง</dt><dd>${p.shipping ? baht(p.shipping) : 'ฟรี'}</dd></div>` : '');
   $('sumTotal').textContent = baht(total());
+  if (CLOSED) {
+    $('payBox').innerHTML = '<div><strong>ยังไม่เปิดรับออร์เดอร์</strong><p>กรุณาอย่าโอนเงิน จนกว่าร้านจะเปิดระบบ</p></div>';
+    return;
+  }
   if (!cfg.promptPay) {
     $('payBox').innerHTML = '<div><strong>ยังไม่เปิดรับโอน</strong><p>ร้านยังไม่ได้ตั้งเลขพร้อมเพย์ ส่งคำสั่งซื้อไว้ก่อนได้ แล้วรอร้านติดต่อกลับ</p></div>';
     return;
@@ -260,15 +298,18 @@ $('orderForm').addEventListener('submit', async e => {
   if (bad.length) { ($(bad[0][0]) || document.querySelector('[name=region]')).focus(); return; }
 
   const btn = $('submit'), label = btn.querySelector('span');
-  btn.disabled = true; label.textContent = 'กำลังบันทึก...';
+  sending = true; btn.disabled = true; label.textContent = 'กำลังบันทึก...';
   try {
     const o = await api('order', { order: Object.assign(v, { qty, total: total(), slip, requestId }) });
     $('receipt').textContent = receipt(o);
     $('dDone').showModal();
     requestId = uid();
-    e.target.reset(); clearSlip(); qty = 1; renderShop();
-  } catch (x) { $('e-form').textContent = x.message; }
-  finally { btn.disabled = false; label.textContent = 'ยืนยันการสั่งซื้อ'; }
+    e.target.reset(); clearSlip(); qty = 1; renderShop(); loadStock();
+  } catch (x) {
+    $('e-form').textContent = x.code === 'NETWORK' ? 'ยังยืนยันไม่ได้ว่าออร์เดอร์ถึงร้าน กด “ยืนยันการสั่งซื้อ” อีกครั้งได้เลย ระบบจะไม่สร้างรายการซ้ำ' : x.message;
+    if (x.code === 'STOCK') loadStock();
+  }
+  finally { sending = false; renderState(); }
 });
 function receipt(o) {
   return ['U-FIT FIT FOR U', 'เลขที่ ' + o.id,
@@ -295,6 +336,7 @@ function view(admin) {
 }
 $('navShop').onclick = () => view(false);
 $('navAdmin').onclick = async () => {
+  if (CLOSED) return toast('ยังไม่ได้เชื่อมหลังบ้าน ดูวิธีตั้งค่าใน README');
   if (!token) return openPin();
   try { await load(); view(true); } catch (x) { if (x.code !== 'AUTH') toast(x.message); }
 };
@@ -397,7 +439,8 @@ function card(o) {
       ${o.hasSlip ? `<button type="button" class="link" data-do="slip">${icon('image')}ดูสลิป</button>` : ''}
       <button type="button" class="link del" data-do="del">${icon('trash-2')}ลบ</button></div></div>
     <div class="side"><b>${baht(o.total)}</b><span>${esc(o.qty)} เซต (${esc(o.meals)} มื้อ)</span>
-      <select aria-label="สถานะของ ${esc(o.id)}">${opts}</select>${o.hasSlip ? '' : '<span class="meta">ไม่ได้แนบสลิป</span>'}</div></article>`;
+      <select aria-label="สถานะของ ${esc(o.id)}">${opts}</select>${o.hasSlip ? '' : '<span class="meta">ไม่ได้แนบสลิป</span>'}
+      ${o.stockCut === 'yes' ? '<span class="meta">ตัดสต็อกแล้ว</span>' : o.status === 'paid' || o.status === 'shipped' ? '<span class="meta warn">ยังไม่ตัดสต็อก</span>' : ''}</div></article>`;
 }
 let delId = '';
 $('orders').addEventListener('click', guard(async e => {
@@ -505,8 +548,13 @@ $('xSample').onclick = guard(async () => {
 });
 
 /* ---------- เริ่มต้น ---------- */
-$('demoBar').hidden = !DEMO;
+$('demoBar').hidden = !DEMO && !CLOSED;
+if (CLOSED) $('demoBar').firstElementChild.textContent = 'ร้านยังไม่เปิดรับออร์เดอร์ผ่านเว็บ ดูเมนูและราคาได้ แต่ยังสั่งซื้อไม่ได้';
 renderShop();
+if (!CLOSED) {
+loadStock();
+setInterval(() => { if (!document.hidden && !$('shop').hidden && !document.querySelector('dialog[open]')) loadStock(); }, 120000);
 api('config').then(c => { cfg = c; renderShop(); }).catch(x => { $('e-form').textContent = x.message; });
 api('images').then(v => { images = v; if (images.some(Boolean)) renderShop(); }).catch(() => {});
+}
 })();
