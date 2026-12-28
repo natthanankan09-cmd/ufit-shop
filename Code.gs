@@ -6,8 +6,12 @@
  * ลืม PIN: เลือกฟังก์ชัน resetPin แล้วกด Run
  */
 var SHEET_NAME = 'Orders';
+var STOCK_SHEET = 'Stock';
+var HOLD_HOURS = 24;        // ออร์เดอร์ที่ยังไม่แนบสลิป กันสต็อกไว้ให้กี่ชั่วโมง
+var MAX_PER_PHONE = 3;      // เบอร์เดียวกันค้าง "รอดำเนินการ" ได้กี่ออร์เดอร์ใน 24 ชม.
+var MAX_PER_10_MIN = 40;    // กันบอตยิงออร์เดอร์รัว ๆ
 var HEADERS = ['id', 'createdAt', 'date', 'name', 'phone', 'address', 'region', 'province',
-  'qty', 'meals', 'price', 'shipping', 'total', 'status', 'slipId', 'requestId'];
+  'qty', 'meals', 'price', 'shipping', 'total', 'status', 'slipId', 'requestId', 'stockCut'];
 var NUMERIC = ['qty', 'meals', 'price', 'shipping', 'total'];
 var STATUSES = ['pending', 'paid', 'shipped', 'cancelled'];
 var REGIONS = ['ภาคกลาง', 'ภาคเหนือ', 'ภาคอีสาน', 'ภาคตะวันออก', 'ภาคตะวันตก', 'ภาคใต้'];
@@ -31,6 +35,8 @@ function setup() {
     p.setProperty('FOLDER_ID', DriveApp.createFolder('U-FIT Files').getId());
   }
   sheet_();
+  stock_();
+  Logger.log('ลิงก์ชีตสำหรับวางในหน้าสต็อก: ' + SpreadsheetApp.openById(p.getProperty('SHEET_ID')).getUrl());
   if (p.getProperty('PIN_HASH')) {
     Logger.log('ติดตั้งไว้แล้ว ใช้ PIN เดิมได้เลย (ถ้าลืม ให้รัน resetPin)');
   } else {
@@ -55,7 +61,7 @@ function doGet() {
 function doPost(e) {
   try {
     var req = JSON.parse(e.postData.contents);
-    var pub = { config: getConfig_, images: getImages_, order: createOrder_, login: login_ };
+    var pub = { stock: getStock_, config: getConfig_, images: getImages_, order: createOrder_, login: login_ };
     var adm = {
       list: listOrders_, status: setStatus_, remove: removeOrder_, slip: getSlip_,
       saveSettings: saveSettings_, 'import': importOrders_, logout: logout_
@@ -104,8 +110,16 @@ function createOrder_(req) {
 
   return locked_(function () {
     // กดซ้ำหรือเน็ตหลุดแล้วส่งใหม่ จะได้ออร์เดอร์เดิม ไม่เกิดรายการซ้ำ
-    var dup = readAll_().filter(function (x) { return x.requestId === requestId; })[0];
+    var all = readAll_();
+    var dup = all.filter(function (x) { return x.requestId === requestId; })[0];
     if (dup) return publicOrder_(dup);
+    checkLimits_(all, phone);
+
+    // กันขายเกินสต็อก: เช็กภายใน lock เดียวกับการบันทึก
+    var left = setsLeft_(all);
+    if (left !== null && qty > left) {
+      fail_(left > 0 ? 'ตอนนี้เหลือ ' + left + ' เซต กรุณาลดจำนวน' : 'ขออภัย สินค้าหมดชั่วคราว', 'STOCK');
+    }
 
     // ราคาคิดจากค่าที่ร้านตั้งไว้เสมอ ไม่เชื่อตัวเลขจากเบราว์เซอร์
     var pack = getConfig_().packages[qty - 1];
@@ -120,17 +134,55 @@ function createOrder_(req) {
       date: Utilities.formatDate(now, TZ, 'yyyy-MM-dd'),
       name: name, phone: phone, address: address, region: o.region, province: province,
       qty: qty, meals: qty * 7, price: pack.price, shipping: pack.shipping, total: total,
-      status: 'pending', slipId: '', requestId: requestId
+      status: 'pending', slipId: '', requestId: requestId, stockCut: ''
     };
     if (o.slip) order.slipId = saveImage_(o.slip, 'slip-' + order.id);
     append_([order]);
+    CacheService.getScriptCache().remove('stock');
     return publicOrder_(order);
   });
 }
 
+function checkLimits_(all, phone) {
+  var now = Date.now(), same = 0, recent = 0;
+  all.forEach(function (o) {
+    var age = now - Date.parse(o.createdAt);
+    if (age < 600000) recent++;
+    if (age < 86400000 && o.phone === phone && o.status === 'pending') same++;
+  });
+  if (same >= MAX_PER_PHONE) fail_('เบอร์นี้มีออร์เดอร์รอตรวจสอบอยู่หลายรายการ กรุณารอร้านติดต่อกลับ', 'LIMIT');
+  if (recent >= MAX_PER_10_MIN) fail_('มีคนสั่งเข้ามาจำนวนมาก กรุณาลองใหม่ในอีกไม่กี่นาที', 'LIMIT');
+}
+
+/* ---------- สต็อก (หน้าสต็อกเป็นคนเขียนชีต Stock) ----------
+ * B1 = จำนวนเซตที่ประกอบได้จากสต็อกจริง, B2 = เวลาอัปเดต (ms), B3 = รายการเมนู (JSON)
+ * B1 ว่าง = ยังไม่ได้เชื่อมหน้าสต็อก จึงไม่จำกัดจำนวน */
+function setsLeft_(orders) {
+  var v = stock_().getRange('B1').getValue();
+  if (v === '' || isNaN(Number(v))) return null;
+  var held = orders.reduce(function (n, o) {
+    if (o.status === 'cancelled' || o.stockCut === 'yes') return n;
+    var old = Date.now() - Date.parse(o.createdAt) > HOLD_HOURS * 3600000;
+    return o.status === 'pending' && !o.slipId && old ? n : n + o.qty;
+  }, 0);
+  return Math.max(0, Math.floor(Number(v)) - held);
+}
+
+function getStock_() {
+  var cache = CacheService.getScriptCache(), hit = cache.get('stock');
+  if (hit) return JSON.parse(hit);
+  var left = setsLeft_(readAll_()), menus = [];
+  try { menus = JSON.parse(String(stock_().getRange('B3').getValue() || '[]')); } catch (e) { console.warn(e); }
+  // บอกลูกค้าแค่ว่าสั่งได้ถึงกี่เซต (สูงสุด 3) ไม่เปิดเผยยอดสต็อกจริง
+  var out = { sets: left === null ? null : Math.min(left, 3), menus: Array.isArray(menus) ? menus.slice(0, 60) : [] };
+  var s = JSON.stringify(out);
+  if (s.length < 30000) cache.put('stock', s, 30);
+  return out;
+}
+
 function publicOrder_(o) {
   var c = {};
-  Object.keys(o).forEach(function (k) { if (k !== 'slipId' && k !== 'requestId') c[k] = o[k]; });
+  Object.keys(o).forEach(function (k) { if (['slipId', 'requestId', 'stockCut'].indexOf(k) < 0) c[k] = o[k]; });
   c.hasSlip = !!o.slipId;
   return c;
 }
@@ -202,6 +254,9 @@ function removeOrder_(req) {
   return locked_(function () {
     var row = findRow_(req.id);
     var order = readAll_()[row - 2];
+    if (order.stockCut === 'yes' && order.status !== 'shipped') {
+      fail_('ออร์เดอร์นี้ตัดสต็อกแล้ว ให้กดยกเลิกและคืนสต็อกในหน้าสต็อกก่อน จึงจะลบได้');
+    }
     sheet_().deleteRow(row);
     if (order.slipId) trashFile_(order.slipId);
     return true;
@@ -259,7 +314,9 @@ function importOrders_(req) {
         qty: Number(o.qty) || 0, meals: Number(o.meals) || 0, price: Number(o.price) || 0,
         shipping: Number(o.shipping) || 0, total: Number(o.total) || 0,
         status: STATUSES.indexOf(o.status) < 0 ? 'pending' : o.status,
-        slipId: '', requestId: 'import-' + o.id
+        slipId: '', requestId: 'import-' + o.id,
+        // ออร์เดอร์เก่าที่ชำระ/ส่งแล้ว ถือว่าตัดสต็อกไปแล้ว ไม่ตัดซ้ำ
+        stockCut: o.stockCut === 'yes' || o.status === 'paid' || o.status === 'shipped' ? 'yes' : ''
       };
     });
     if (rows.length) append_(rows);
@@ -278,6 +335,22 @@ function sheet_() {
     sh = ss.insertSheet(SHEET_NAME);
     sh.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
     sh.setFrozenRows(1);
+  } else if (String(sh.getRange(1, HEADERS.length).getValue()) !== HEADERS[HEADERS.length - 1]) {
+    // ชีตจากเวอร์ชันก่อน: เติมหัวคอลัมน์ใหม่ ข้อมูลเดิมไม่เปลี่ยน
+    if (sh.getMaxColumns() < HEADERS.length) sh.insertColumnsAfter(sh.getMaxColumns(), HEADERS.length - sh.getMaxColumns());
+    sh.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
+  }
+  return sh;
+}
+
+function stock_() {
+  sheet_();
+  var ss = SpreadsheetApp.openById(props_().getProperty('SHEET_ID'));
+  var sh = ss.getSheetByName(STOCK_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(STOCK_SHEET);
+    sh.getRange('A1:A3').setValues([['sets'], ['updatedAt'], ['menus']]);
+    sh.getRange('B3').setNumberFormat('@');
   }
   return sh;
 }
